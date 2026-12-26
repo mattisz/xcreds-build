@@ -50,10 +50,9 @@ jobs:
           cd xcreds
           git checkout "tags/${{ github.event.inputs.tag }}" -b build
 
-          # Submodules
-          git submodule set-url tcsopensourcetools https://bitbucket.org/twocanoes/tcsopensourcetools.git
-          gsed -i 's|git@bitbucket.org:twocanoes/tcsopensourcetools.git|https://bitbucket.org/twocanoes/tcsopensourcetools.git|' .gitmodules
-          git submodule update --init --recursive
+          # Submodules (moved to GitLab as of 5.10/5.11; productlicense is private, so only init tcsopensourcetools)
+          git submodule set-url tcsopensourcetools https://gitlab.com/twocanoes/tcsopensourcetools.git
+          git submodule update --init --recursive tcsopensourcetools
 
           # Fix bundle ID & signing team
           echo "fixing bundle id and signing team"
@@ -63,11 +62,27 @@ jobs:
           # Rename files with bundleid
           find . -iname '*com.twocanoes*' -exec bash -c 'old="$1"; new=$(printf "%s\n" "$old" | sed "s/com\.twocanoes/$2/"); mv "$old" "$new"' _ {} "$BUNDLE_ID_PREFIX" \;
 
-          # Disable license check
-          echo "disabling license check"
-          file_line=$(grep -A1 -Rn 'func currentLicenseState' | tail -n1 | grep -o '.*[[:digit:]].*\-')
-          line_num=$(echo "$file_line" | grep -oE '[[:digit:]]+')
-          echo "$file_line" | sed 's/\-.*//' | sed -e 's_\(.*\)_"\1"_g' | xargs gsed -i "${line_num}i\        return .valid(31536000)"
+          # Replace the private ProductLicense module (source submodule since 5.11) with local stand-ins
+          echo "stubbing ProductLicense"
+          gsed -i '/ProductLicense\.framework in /d' XCreds.xcodeproj/project.pbxproj
+          perl -0pi -e 's{\n\t\t\tprojectReferences = \(.*?\n\t\t\t\);}{}s or die "projectReferences not found"' XCreds.xcodeproj/project.pbxproj
+          gsed -i '/#import <ProductLicense\/ProductLicense.h>/d' XCreds/XCreds-Bridging-Header.h XCreds/XCredsLoginPlugIn-Bridging-Header.h
+          grep -rl --include='*.swift' '^import ProductLicense' . | while read -r f; do gsed -i '/^import ProductLicense/d' "$f"; done
+          # WebViewController.swift is compiled into both targets that use these classes (XCreds, XCredsLoginPlugin)
+          cat <<'EOF' >> XCreds/WebViewController.swift
+
+          // ---- FreeIPA build: stand-ins for the private ProductLicense module ----
+          enum LicenseState { case valid(Int), invalid, trial(Int), trialExpired, expired }
+          final class LicenseChecker {
+              static func currentLicenseState(bundleID: String) -> LicenseState { return .valid(31536000) }
+          }
+          enum LicenseUsageEvent { case checkin }
+          final class VersionCheck: Sendable {
+              static let shared = VersionCheck()
+              func reportLicenseUsage(event: LicenseUsageEvent) async {}
+              func versionForIdentifier(identifier: String, version: String, completion: (Bool, String) -> Void) async {}
+          }
+          EOF
 
           # Overwrite build.sh
           echo "overwriging build.sh"
@@ -78,18 +93,6 @@ jobs:
           SKIP_DMG=1 ./build.sh --force
           popd
           EOF
-
-          # Local productlicense.json
-          echo "creating local productlicense.json"
-          cat <<EOF > /tmp/productlicense.json
-          {
-            "1.4.0": "https://api.bitbucket.org/2.0/repositories/twocanoes/productlicense-public/downloads/ProductLicense.framework.zip"
-          }
-          EOF
-
-          # Fix Cartfile
-          echo "Fixing Cartfile"
-          echo 'binary "file:///tmp/productlicense.json"' > Cartfile
 
           # Disable git in build script
           echo "disable git in build"
