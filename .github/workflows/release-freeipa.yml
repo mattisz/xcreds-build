@@ -84,6 +84,62 @@ jobs:
           }
           EOF
 
+          # WebAuthn bridge: lets the Keycloak page use a USB security key from the XCreds web view,
+          # including at the login window (see WebAuthnBridge.swift in this repo)
+          echo "adding WebAuthn bridge"
+          cat "$GITHUB_WORKSPACE/WebAuthnBridge.swift" >> XCreds/WebViewController.swift
+          gsed -i 's/^\(\s*\)self\.webView\.navigationDelegate = self$/&\n\1XCredsWebAuthnBridge.install(on: self.webView)/' XCreds/WebViewController.swift
+          [ "$(grep -c 'XCredsWebAuthnBridge.install(on: self.webView)' XCreds/WebViewController.swift)" = 1 ] || { echo "WebAuthn hook point not found"; exit 1; }
+          # The USB side needs root at the login window: run it as a subcommand of the XCreds binary from a LaunchDaemon
+          gsed -i 's/ClearDSEntries\.self, RunApp\.self\]/ClearDSEntries.self, WebAuthnHelper.self, RunApp.self]/' XCreds/AppDelegate.swift
+          grep -q 'WebAuthnHelper.self' XCreds/AppDelegate.swift || { echo "CLI subcommand list not found"; exit 1; }
+          cat <<'EOF' >> XCreds/AppDelegate.swift
+
+          extension xcreds {
+              struct WebAuthnHelper: ParsableCommand {
+                  static var configuration = CommandConfiguration(commandName: "webauthn-helper", abstract: "Run the WebAuthn USB helper (started by launchd as root).")
+                  func run() throws { XCWAHelperServer.run() }
+              }
+          }
+          EOF
+          # Installer: register the helper daemon (inserted before the script's early exits)
+          cat <<EOF > /tmp/xcwa_postinstall_block.sh
+          # WebAuthn USB helper (FreeIPA build)
+          xcwa_plist="\${target_volume}/Library/LaunchDaemons/$BUNDLE_ID_PREFIX.xcreds.webauthn-helper.plist"
+          cat > "\${xcwa_plist}" <<'XCWAPLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>Label</key><string>$BUNDLE_ID_PREFIX.xcreds.webauthn-helper</string>
+              <key>ProgramArguments</key>
+              <array><string>/Applications/XCreds.app/Contents/MacOS/XCreds</string><string>webauthn-helper</string></array>
+              <key>RunAtLoad</key><true/>
+              <key>KeepAlive</key><true/>
+          </dict>
+          </plist>
+          XCWAPLIST
+          chown root:wheel "\${xcwa_plist}" || true
+          chmod 644 "\${xcwa_plist}" || true
+          /bin/launchctl bootout system/$BUNDLE_ID_PREFIX.xcreds.webauthn-helper 2>/dev/null || true
+          /bin/launchctl bootstrap system "\${xcwa_plist}" || true
+
+          EOF
+          gsed -i '/^if \/usr\/bin\/pgrep -q "Setup Assistant"/e cat /tmp/xcwa_postinstall_block.sh' build_resources/Packages/XCreds/scripts/postinstall.sh
+          grep -q 'webauthn-helper' build_resources/Packages/XCreds/scripts/postinstall.sh || { echo "postinstall hook point not found"; exit 1; }
+
+          # Optional: let the XCreds app use WebAuthn/passkeys in its web view for one domain.
+          # Only runs when both WEBAUTHN_DOMAIN and XCREDS_APP_PROFILE secrets are set.
+          WEBAUTHN_DOMAIN="${{ secrets.WEBAUTHN_DOMAIN }}"
+          XCREDS_APP_PROFILE_B64="${{ secrets.XCREDS_APP_PROFILE }}"
+          if [ -n "$WEBAUTHN_DOMAIN" ] && [ -n "$XCREDS_APP_PROFILE_B64" ]; then
+            echo "adding associated-domains entitlement to the XCreds app"
+            # xCreds.entitlements is shared with the login plugin, so the app gets its own copy
+            cp XCreds/xCreds.entitlements XCreds/xCreds-app.entitlements
+            /usr/libexec/PlistBuddy -c "Add :com.apple.developer.associated-domains array" -c "Add :com.apple.developer.associated-domains:0 string webcredentials:$WEBAUTHN_DOMAIN" XCreds/xCreds-app.entitlements
+            P="$BUNDLE_ID_PREFIX" perl -0pi -e '$n = s{CODE_SIGN_ENTITLEMENTS = XCreds/xCreds\.entitlements;((?:(?!\n\t\t\};).)*?PRODUCT_BUNDLE_IDENTIFIER = \Q$ENV{P}\E\.xcreds;)}{CODE_SIGN_ENTITLEMENTS = "XCreds/xCreds-app.entitlements";$1}gs; $n == 2 or die "expected 2 XCreds app build configs, patched $n"' XCreds.xcodeproj/project.pbxproj
+          fi
+
           # Overwrite build.sh
           echo "overwriging build.sh"
           cat <<EOF > build.sh
@@ -149,6 +205,14 @@ jobs:
           extension_uuid=$(security cms -D -i "$HOME/Library/MobileDevice/Provisioning Profiles/extension.provisionprofile" | plutil -extract UUID xml1 -o - - | xmllint --xpath "string(//string)" -)
           mv "$HOME/Library/MobileDevice/Provisioning Profiles/extension.provisionprofile" "$HOME/Library/MobileDevice/Provisioning Profiles/$extension_uuid.provisionprofile"
 
+          app_profile_entry=""
+          if [ -n "$WEBAUTHN_DOMAIN" ] && [ -n "$XCREDS_APP_PROFILE_B64" ]; then
+            echo "$XCREDS_APP_PROFILE_B64" | base64 --decode > "$HOME/Library/MobileDevice/Provisioning Profiles/xcredsapp.provisionprofile"
+            app_uuid=$(security cms -D -i "$HOME/Library/MobileDevice/Provisioning Profiles/xcredsapp.provisionprofile" | plutil -extract UUID xml1 -o - - | xmllint --xpath "string(//string)" -)
+            mv "$HOME/Library/MobileDevice/Provisioning Profiles/xcredsapp.provisionprofile" "$HOME/Library/MobileDevice/Provisioning Profiles/$app_uuid.provisionprofile"
+            app_profile_entry="<key>$BUNDLE_ID_PREFIX.xcreds</key><string>$app_uuid</string>"
+          fi
+
           # Overwrite exportOptions.plist
           echo "Overwriting exportOptions.plist"
           cat <<EOF > build_resources/exportOptions.plist
@@ -166,6 +230,7 @@ jobs:
                   <string>$autofill_uuid</string>
                   <key>${{ secrets.BUNDLE_ID_PREFIX }}.xcreds.XCreds-AutoFill.XCreds-AutoFill-Extension</key>
                   <string>$extension_uuid</string>
+                  $app_profile_entry
               </dict>
           </dict>
           </plist>
