@@ -503,8 +503,11 @@ final class XCredsWebAuthnBridge: NSObject, WKScriptMessageHandlerWithReply {
         if (banner || !document.body) return;
         banner = document.createElement('div');
         banner.textContent = 'Touch your security key\u2026';
-        banner.setAttribute('style', 'position:fixed;left:0;right:0;top:0;z-index:2147483647;padding:14px;text-align:center;' +
-          'font:600 16px -apple-system,sans-serif;color:#fff;background:#1f6feb;box-shadow:0 2px 8px rgba(0,0,0,.4)');
+        // A centred pill well below the top edge: at the login window the page is full screen, and a bar
+        // at the very top sits under the MacBook camera notch.
+        banner.setAttribute('style', 'position:fixed;left:50%;top:88px;transform:translateX(-50%);z-index:2147483647;' +
+          'padding:14px 28px;border-radius:12px;white-space:nowrap;text-align:center;' +
+          'font:600 16px -apple-system,sans-serif;color:#fff;background:#1f6feb;box-shadow:0 4px 16px rgba(0,0,0,.45)');
         document.body.appendChild(banner);
       };
       var hide = function () { if (banner) { banner.remove(); banner = null; } };
