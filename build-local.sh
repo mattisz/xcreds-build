@@ -101,6 +101,16 @@ chmod 644 "\${xcwa_plist}" || true
 EOF
 gsed -i '/^if \/usr\/bin\/pgrep -q "Setup Assistant"/e cat /tmp/xcwa_postinstall_block.sh' build_resources/Packages/XCreds/scripts/postinstall.sh
 grep -q 'webauthn-helper' build_resources/Packages/XCreds/scripts/postinstall.sh || { echo "postinstall hook point not found"; exit 1; }
+# Uninstaller: stop and remove the helper daemon
+cat <<EOF > /tmp/xcwa_uninstall_block.sh
+# WebAuthn USB helper (FreeIPA build)
+/bin/launchctl bootout system/$BUNDLE_ID_PREFIX.xcreds.webauthn-helper 2>/dev/null || true
+rm -f "\${target_volume}/Library/LaunchDaemons/$BUNDLE_ID_PREFIX.xcreds.webauthn-helper.plist"
+rm -f /var/run/xcreds-webauthn.sock
+
+EOF
+gsed -i '/^\/usr\/sbin\/pkgutil --forget/e cat /tmp/xcwa_uninstall_block.sh' "build_resources/Packages/XCreds Uninstaller/Scripts/postinstall.sh"
+grep -q 'webauthn-helper' "build_resources/Packages/XCreds Uninstaller/Scripts/postinstall.sh" || { echo "uninstaller hook point not found"; exit 1; }
 
 # Optional: let the XCreds app use WebAuthn/passkeys in its web view for one domain.
 # Only runs when both WEBAUTHN_DOMAIN and XCREDS_APP_PROFILE secrets are set.
