@@ -10,10 +10,12 @@
 //                                   |  if USB access is refused (login window, _securityagent)
 //                                   +->  root helper over a Unix socket  ->  security key
 //
-// Limits of this version: sign-in only (no registration), USB only, no FIDO2 PIN / user
-// verification (touch only).
+// Limits of this version: sign-in only (no registration), USB only. The key's FIDO2 PIN is asked
+// for when the site requires user verification, or prefers it and the key has a PIN set.
 // =====================================================================================
 
+import AppKit
+import CommonCrypto
 import CryptoKit
 import Foundation
 import IOKit.hid
@@ -31,6 +33,8 @@ enum XCWAError: Error, CustomStringConvertible {
     case timeout
     case protocolError(String)
     case helper(String)
+    case pinNotSet
+    case cancelled
 
     var description: String {
         switch self {
@@ -41,12 +45,19 @@ enum XCWAError: Error, CustomStringConvertible {
             switch c {
             case 0x2e: return "This security key has no credential for this site"
             case 0x27, 0x2f: return "The request was cancelled or timed out on the security key"
-            case 0x31, 0x33, 0x35, 0x36: return "The security key requires its PIN, which this build does not support (CTAP error 0x\(String(c, radix: 16)))"
+            case 0x31: return "Wrong security key PIN"
+            case 0x32: return "The security key PIN is blocked after too many wrong attempts; the key must be reset"
+            case 0x34: return "Too many wrong PIN attempts; unplug the security key, plug it back in, and try again"
+            case 0x33: return "The security key rejected the PIN authorisation"
+            case 0x35: return "This security key has no PIN set"
+            case 0x36: return "The security key requires its PIN for this sign-in"
             default: return "Security key returned CTAP error 0x\(String(c, radix: 16))"
             }
         case .timeout: return "Timed out waiting for the security key"
         case .protocolError(let s): return "Unexpected reply from security key: \(s)"
         case .helper(let s): return "WebAuthn helper: \(s)"
+        case .pinNotSet: return "This site requires a security key PIN, but this key has no PIN set. Set one first (for example in a browser or with ykman)."
+        case .cancelled: return "Cancelled"
         }
     }
 }
@@ -153,7 +164,83 @@ indirect enum XCWACBOR {
         for (k, v) in m { if case .text(let s) = k, s == key { return v } }
         return nil
     }
+    subscript(neg key: Int64) -> XCWACBOR? {
+        guard case .map(let m) = self else { return nil }
+        for (k, v) in m { if case .nint(let n) = k, n == key { return v } }
+        return nil
+    }
     var bytesValue: Data? { if case .bytes(let d) = self { return d }; return nil }
+    var uintValue: UInt64? { if case .uint(let n) = self { return n }; return nil }
+    var boolValue: Bool? { if case .bool(let b) = self { return b }; return nil }
+}
+
+// MARK: - CTAP2 PIN/UV auth protocols 1 and 2 (platform side)
+
+struct XCWAKeyInfo {
+    var clientPinSet: Bool
+    var pinProtocol: UInt64
+    var supportsPermissions: Bool
+}
+
+struct XCWAPinSession {
+    let version: UInt64
+    let platformKey: XCWACBOR
+    private let aesKey: Data
+    private let hmacKey: Data
+
+    /// Runs ECDH against the authenticator's key-agreement key (COSE x/y) with a fresh platform key.
+    init(version: UInt64, authenticatorX x: Data, y: Data) throws {
+        self.version = version
+        let priv = P256.KeyAgreement.PrivateKey()
+        let peer = try P256.KeyAgreement.PublicKey(x963Representation: Data([0x04]) + x + y)
+        let z = try priv.sharedSecretFromKeyAgreement(with: peer).withUnsafeBytes { Data($0) }
+        if version == 2 {
+            let ikm = SymmetricKey(data: z), salt = Data(count: 32)
+            hmacKey = HKDF<SHA256>.deriveKey(inputKeyMaterial: ikm, salt: salt, info: Data("CTAP2 HMAC key".utf8), outputByteCount: 32).withUnsafeBytes { Data($0) }
+            aesKey = HKDF<SHA256>.deriveKey(inputKeyMaterial: ikm, salt: salt, info: Data("CTAP2 AES key".utf8), outputByteCount: 32).withUnsafeBytes { Data($0) }
+        } else {
+            let k = Data(SHA256.hash(data: z))
+            hmacKey = k; aesKey = k
+        }
+        let pub = priv.publicKey.x963Representation
+        platformKey = .map([(.uint(1), .uint(2)), (.uint(3), .nint(-25)), (.nint(-1), .uint(1)),
+                            (.nint(-2), .bytes(Data(pub.dropFirst().prefix(32)))), (.nint(-3), .bytes(Data(pub.suffix(32))))])
+    }
+
+    func encrypt(_ plaintext: Data) throws -> Data {
+        if version == 2 {
+            let iv = Data((0..<16).map { _ in UInt8.random(in: 0...255) })
+            return iv + (try Self.aesCBC(CCOperation(kCCEncrypt), key: aesKey, iv: iv, data: plaintext))
+        }
+        return try Self.aesCBC(CCOperation(kCCEncrypt), key: aesKey, iv: Data(count: 16), data: plaintext)
+    }
+
+    func decrypt(_ ciphertext: Data) throws -> Data {
+        if version == 2 {
+            guard ciphertext.count > 16 else { throw XCWAError.protocolError("short ciphertext") }
+            return try Self.aesCBC(CCOperation(kCCDecrypt), key: aesKey, iv: Data(ciphertext.prefix(16)), data: Data(ciphertext.dropFirst(16)))
+        }
+        return try Self.aesCBC(CCOperation(kCCDecrypt), key: aesKey, iv: Data(count: 16), data: ciphertext)
+    }
+
+    /// pinUvAuthParam for a message, keyed with the PIN token.
+    static func authenticate(token: Data, message: Data, version: UInt64) -> Data {
+        let mac = Data(HMAC<SHA256>.authenticationCode(for: message, using: SymmetricKey(data: token)))
+        return version == 2 ? mac : Data(mac.prefix(16))
+    }
+
+    static func aesCBC(_ op: CCOperation, key: Data, iv: Data, data: Data) throws -> Data {
+        guard !data.isEmpty, data.count % kCCBlockSizeAES128 == 0, key.count == kCCKeySizeAES256, iv.count == kCCBlockSizeAES128 else {
+            throw XCWAError.protocolError("bad AES input")
+        }
+        var out = [UInt8](repeating: 0, count: data.count + kCCBlockSizeAES128)
+        var moved = 0
+        let status = key.withUnsafeBytes { k in iv.withUnsafeBytes { i in data.withUnsafeBytes { d in
+            CCCrypt(op, CCAlgorithm(kCCAlgorithmAES), 0, k.baseAddress, key.count, i.baseAddress, d.baseAddress, data.count, &out, out.count, &moved)
+        } } }
+        guard status == kCCSuccess else { throw XCWAError.protocolError("AES failed (\(status))") }
+        return Data(out.prefix(moved))
+    }
 }
 
 // MARK: - CTAPHID transport
@@ -271,15 +358,53 @@ final class XCWAHIDKey {
         }
     }
 
-    func getAssertion(rpId: String, clientDataHash: Data, allowList: [Data], timeout: TimeInterval, onWaiting: (Bool) -> Void) throws -> XCWAAssertion {
+    /// One CTAP2 command: returns the decoded CBOR reply, or throws `.ctap(status)`.
+    func ctap(_ command: UInt8, _ params: XCWACBOR?, timeout: TimeInterval = 10, onWaiting: (Bool) -> Void = { _ in }) throws -> XCWACBOR {
+        let reply = try transact(command: 0x90, payload: Data([command]) + (params?.encode() ?? Data()), timeout: timeout, onWaiting: onWaiting)
+        guard let status = reply.first else { throw XCWAError.protocolError("empty reply") }
+        guard status == 0 else { throw XCWAError.ctap(status) }
+        return reply.count > 1 ? try XCWACBOR.decode(Data(reply.dropFirst())) : .map([])
+    }
+
+    func getInfo() throws -> XCWAKeyInfo {
+        let info = try ctap(0x04, nil)
+        var proto: UInt64 = 1
+        if case .array(let list)? = info[6] { proto = list.compactMap { $0.uintValue }.first { $0 == 1 || $0 == 2 } ?? 1 }
+        return XCWAKeyInfo(clientPinSet: info[4]?["clientPin"]?.boolValue ?? false, pinProtocol: proto,
+                           supportsPermissions: info[4]?["pinUvAuthToken"]?.boolValue ?? false)
+    }
+
+    /// PIN attempts left before the key blocks its PIN. Does not use up an attempt.
+    func pinRetries(pinProtocol: UInt64) throws -> Int {
+        let r = try ctap(0x06, .map([(.uint(1), .uint(pinProtocol)), (.uint(2), .uint(1))]))
+        guard let n = r[3]?.uintValue else { throw XCWAError.protocolError("no PIN retry count") }
+        return Int(n)
+    }
+
+    /// Exchanges the PIN for a PIN token. Throws `.ctap(0x31)` for a wrong PIN.
+    func pinToken(pin: String, rpId: String, info: XCWAKeyInfo) throws -> Data {
+        let agreement = try ctap(0x06, .map([(.uint(1), .uint(info.pinProtocol)), (.uint(2), .uint(2))]))
+        guard let cose = agreement[1], let x = cose[neg: -2]?.bytesValue, let y = cose[neg: -3]?.bytesValue, x.count == 32, y.count == 32 else {
+            throw XCWAError.protocolError("bad key agreement key")
+        }
+        let session = try XCWAPinSession(version: info.pinProtocol, authenticatorX: x, y: y)
+        let pinHashEnc = try session.encrypt(Data(Data(SHA256.hash(data: Data(pin.utf8))).prefix(16)))
+        var params: [(XCWACBOR, XCWACBOR)] = [(.uint(1), .uint(info.pinProtocol)), (.uint(2), .uint(info.supportsPermissions ? 9 : 5)),
+                                              (.uint(3), session.platformKey), (.uint(6), .bytes(pinHashEnc))]
+        if info.supportsPermissions { params += [(.uint(9), .uint(0x02)), (.uint(10), .text(rpId))] }   // permission: getAssertion, this RP only
+        let reply = try ctap(0x06, .map(params))
+        guard let encrypted = reply[2]?.bytesValue else { throw XCWAError.protocolError("no PIN token") }
+        return try session.decrypt(encrypted)
+    }
+
+    func getAssertion(rpId: String, clientDataHash: Data, allowList: [Data], pinAuth: (param: Data, pinProtocol: UInt64)? = nil,
+                      timeout: TimeInterval, onWaiting: (Bool) -> Void) throws -> XCWAAssertion {
         var request: [(XCWACBOR, XCWACBOR)] = [(.uint(1), .text(rpId)), (.uint(2), .bytes(clientDataHash))]
         if !allowList.isEmpty {
             request.append((.uint(3), .array(allowList.map { .map([(.text("id"), .bytes($0)), (.text("type"), .text("public-key"))]) })))
         }
-        let reply = try transact(command: 0x90, payload: Data([0x02]) + XCWACBOR.map(request).encode(), timeout: timeout, onWaiting: onWaiting)
-        guard let status = reply.first else { throw XCWAError.protocolError("empty reply") }
-        guard status == 0 else { throw XCWAError.ctap(status) }
-        let cbor = try XCWACBOR.decode(reply.dropFirst())
+        if let pinAuth { request += [(.uint(6), .bytes(pinAuth.param)), (.uint(7), .uint(pinAuth.pinProtocol))] }
+        let cbor = try ctap(0x02, .map(request), timeout: timeout, onWaiting: onWaiting)
         guard let authData = cbor[2]?.bytesValue, let signature = cbor[3]?.bytesValue else {
             throw XCWAError.protocolError("assertion is missing fields")
         }
@@ -291,31 +416,48 @@ final class XCWAHIDKey {
 // MARK: - request shared by the direct path and the helper
 
 struct XCWARequest: Codable {
+    var op: String? = nil           // nil / "assert", or "info" (is a PIN set, how many tries are left)
     var rpId: String
     var clientDataHash: String      // base64url
     var allowList: [String]         // base64url credential IDs
     var timeout: Double
+    var pin: String? = nil          // security key PIN; never logged
 }
 
 struct XCWAReply: Codable {
     var ok: Bool
-    var error: String?
-    var credentialId: String?
-    var authenticatorData: String?
-    var signature: String?
-    var userHandle: String?
+    var error: String? = nil
+    var ctapError: Int? = nil
+    var credentialId: String? = nil
+    var authenticatorData: String? = nil
+    var signature: String? = nil
+    var userHandle: String? = nil
+    var clientPinSet: Bool? = nil
+    var pinRetries: Int? = nil
 }
 
 enum XCWAAuthenticator {
     /// Talks to the key from the calling thread. Throws `.notPrivileged` if this process may not open it.
     static func performDirect(_ req: XCWARequest, onWaiting: (Bool) -> Void) throws -> XCWAReply {
-        guard let hash = Data(xcwaBase64URL: req.clientDataHash), hash.count == 32 else { throw XCWAError.protocolError("bad clientDataHash") }
-        let allow = req.allowList.compactMap { Data(xcwaBase64URL: $0) }
         let key = try XCWAHIDKey.openFirst()
         defer { key.close() }
-        let a = try key.getAssertion(rpId: req.rpId, clientDataHash: hash, allowList: allow, timeout: min(max(req.timeout, 5), 120), onWaiting: onWaiting)
+        if req.op == "info" {
+            let info = try key.getInfo()
+            return XCWAReply(ok: true, clientPinSet: info.clientPinSet, pinRetries: info.clientPinSet ? try? key.pinRetries(pinProtocol: info.pinProtocol) : nil)
+        }
+        guard let hash = Data(xcwaBase64URL: req.clientDataHash), hash.count == 32 else { throw XCWAError.protocolError("bad clientDataHash") }
+        let allow = req.allowList.compactMap { Data(xcwaBase64URL: $0) }
+        var pinAuth: (param: Data, pinProtocol: UInt64)? = nil
+        if let pin = req.pin {
+            let info = try key.getInfo()
+            guard info.clientPinSet else { throw XCWAError.pinNotSet }
+            let token = try key.pinToken(pin: pin, rpId: req.rpId, info: info)
+            pinAuth = (XCWAPinSession.authenticate(token: token, message: hash, version: info.pinProtocol), info.pinProtocol)
+        }
+        let a = try key.getAssertion(rpId: req.rpId, clientDataHash: hash, allowList: allow, pinAuth: pinAuth,
+                                     timeout: min(max(req.timeout, 5), 120), onWaiting: onWaiting)
         guard let credentialId = a.credentialId else { throw XCWAError.protocolError("key did not say which credential it used") }
-        return XCWAReply(ok: true, error: nil, credentialId: credentialId.xcwaBase64URL(), authenticatorData: a.authenticatorData.xcwaBase64URL(),
+        return XCWAReply(ok: true, credentialId: credentialId.xcwaBase64URL(), authenticatorData: a.authenticatorData.xcwaBase64URL(),
                          signature: a.signature.xcwaBase64URL(), userHandle: a.userHandle?.xcwaBase64URL())
     }
 
@@ -347,7 +489,11 @@ enum XCWAHelperClient {
         try XCWASocketIO.writeLine(fd, try JSONEncoder().encode(req))
         guard let line = XCWASocketIO.readLine(fd) else { throw XCWAError.helper("no reply") }
         let reply = try JSONDecoder().decode(XCWAReply.self, from: line)
-        guard reply.ok else { throw XCWAError.helper(reply.error ?? "failed") }
+        guard reply.ok else {
+            if let code = reply.ctapError { throw XCWAError.ctap(UInt8(truncatingIfNeeded: code)) }
+            if reply.error == "pin-not-set" { throw XCWAError.pinNotSet }
+            throw XCWAError.helper(reply.error ?? "failed")
+        }
         return reply
     }
 }
@@ -398,15 +544,17 @@ enum XCWAHelperServer {
             let client = accept(fd, nil, nil)
             guard client >= 0 else { continue }
             var uid: uid_t = 0, gid: gid_t = 0
-            var reply = XCWAReply(ok: false, error: "refused", credentialId: nil, authenticatorData: nil, signature: nil, userHandle: nil)
+            var reply = XCWAReply(ok: false, error: "refused")
             if getpeereid(client, &uid, &gid) == 0, allowedUIDs.contains(uid) {
                 var tv = timeval(tv_sec: 5, tv_usec: 0)
                 setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
                 if let line = XCWASocketIO.readLine(client), let req = try? JSONDecoder().decode(XCWARequest.self, from: line) {
-                    XCWALog("helper: request from uid \(uid) for \(req.rpId), \(req.allowList.count) allowed credential(s)")
+                    XCWALog("helper: \(req.op ?? "assert") request from uid \(uid) for \(req.rpId), \(req.allowList.count) allowed credential(s), PIN \(req.pin == nil ? "not supplied" : "supplied")")
                     do { reply = try XCWAAuthenticator.performDirect(req, onWaiting: { _ in }) }
+                    catch XCWAError.ctap(let code) { reply.error = "\(XCWAError.ctap(code))"; reply.ctapError = Int(code) }
+                    catch XCWAError.pinNotSet { reply.error = "pin-not-set" }
                     catch { reply.error = "\(error)" }
-                    XCWALog("helper: \(reply.ok ? "assertion returned" : "failed: \(reply.error ?? "?")")")
+                    XCWALog("helper: \(reply.ok ? "ok" : "failed: \(reply.error ?? "?")")")
                 } else { reply.error = "malformed request" }
             } else {
                 XCWALog("helper: refused connection from uid \(uid)")
@@ -424,6 +572,8 @@ final class XCredsWebAuthnBridge: NSObject, WKScriptMessageHandlerWithReply {
     private static var installed = NSHashTable<WKUserContentController>.weakObjects()
     /// Test hook: always go through the helper, even where direct USB access would work.
     static var forceHelper = false
+    /// Test hook: ask for the PIN even when the site does not require user verification.
+    static var forcePIN = false
 
     /// Adds the page shim and message handler to a web view. Safe to call repeatedly.
     static func install(on webView: WKWebView) {
@@ -450,9 +600,9 @@ final class XCredsWebAuthnBridge: NSObject, WKScriptMessageHandlerWithReply {
             XCWALog("refused: page \(host) asked for relying party \(rpId)")
             replyHandler(nil, "This page is not allowed to use credentials for \(rpId)"); return
         }
-        if (body["userVerification"] as? String) == "required" {
-            XCWALog("note: site requires user verification (PIN); this build only does touch, the site may reject the result")
-        }
+        // required: always ask for the PIN. preferred (the default): ask if the key has one, as browsers do.
+        // discouraged: touch only.
+        let uv = Self.forcePIN ? "required" : ((body["userVerification"] as? String) ?? "preferred")
         let port = origin.port
         let originString = "https://\(host)" + ((port == 0 || port == 443) ? "" : ":\(port)")
         // Field order and exact form follow the WebAuthn spec's serialization.
@@ -464,9 +614,9 @@ final class XCredsWebAuthnBridge: NSObject, WKScriptMessageHandlerWithReply {
         XCWALog("request from \(originString) for \(rpId), \(allow.count) allowed credential(s)")
 
         let forceHelper = Self.forceHelper
-        Thread.detachNewThread {
+        Thread.detachNewThread { [weak webView = message.webView] in
             let result: Result<XCWAReply, Error>
-            do { result = .success(try XCWAAuthenticator.perform(req, forceHelper: forceHelper)) } catch { result = .failure(error) }
+            do { result = .success(try Self.run(req, userVerification: uv, forceHelper: forceHelper, webView: webView)) } catch { result = .failure(error) }
             DispatchQueue.main.async {
                 switch result {
                 case .success(let r):
@@ -481,6 +631,67 @@ final class XCredsWebAuthnBridge: NSObject, WKScriptMessageHandlerWithReply {
                 }
             }
         }
+    }
+
+    /// Runs on a background thread. Asks for the PIN when the site requires user verification, prefers it and the
+    /// key has a PIN, or the key demands it; the PIN is asked for natively (it never passes through the page) and wrong PINs can be retried.
+    private static func run(_ request: XCWARequest, userVerification: String, forceHelper: Bool, webView: WKWebView?) throws -> XCWAReply {
+        var req = request
+        var needPIN = userVerification == "required"
+        if userVerification == "preferred" {
+            var infoReq = req; infoReq.op = "info"
+            needPIN = (try? XCWAAuthenticator.perform(infoReq, forceHelper: forceHelper))?.clientPinSet == true
+        }
+        var notice: String? = nil
+        while true {
+            if needPIN {
+                var infoReq = req; infoReq.op = "info"; infoReq.pin = nil
+                let info = try XCWAAuthenticator.perform(infoReq, forceHelper: forceHelper)
+                guard info.clientPinSet == true else { throw XCWAError.pinNotSet }
+                if let left = info.pinRetries, left == 0 { throw XCWAError.ctap(0x32) }
+                setStatus("Enter your security key PIN\u{2026}", on: webView)
+                guard let pin = askPIN(retries: info.pinRetries, notice: notice, webView: webView) else { throw XCWAError.cancelled }
+                req.pin = pin
+                setStatus("Touch your security key\u{2026}", on: webView)
+            }
+            do { return try XCWAAuthenticator.perform(req, forceHelper: forceHelper) }
+            catch XCWAError.ctap(0x31) { XCWALog("wrong PIN"); notice = "That PIN was not correct." }
+            catch XCWAError.ctap(0x36) where !needPIN { XCWALog("key requires its PIN for this request"); needPIN = true }
+        }
+    }
+
+    private static func setStatus(_ text: String, on webView: WKWebView?) {
+        DispatchQueue.main.async {
+            guard let data = try? JSONSerialization.data(withJSONObject: [text]), let json = String(data: data, encoding: .utf8) else { return }
+            webView?.evaluateJavaScript("window.__xcredsWebAuthnStatus && window.__xcredsWebAuthnStatus(\(json)[0])", completionHandler: nil)
+        }
+    }
+
+    /// Shows a native PIN prompt (a sheet on the web view's window) and waits for it. Returns nil if cancelled.
+    private static func askPIN(retries: Int?, notice: String?, webView: WKWebView?) -> String? {
+        let done = DispatchSemaphore(value: 0)
+        var pin: String? = nil
+        DispatchQueue.main.async {
+            let alert = NSAlert()
+            alert.messageText = "Security key PIN"
+            var text = "Enter the PIN for your security key."
+            if let notice { text = notice + " " + text }
+            if let retries, retries <= 5 || notice != nil { text += " \(retries) attempt\(retries == 1 ? "" : "s") left before the key locks." }
+            alert.informativeText = text
+            let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+            alert.accessoryView = field
+            alert.addButton(withTitle: "OK")
+            alert.addButton(withTitle: "Cancel")
+            alert.window.initialFirstResponder = field
+            let finish: (NSApplication.ModalResponse) -> Void = { response in
+                let value = field.stringValue
+                if response == .alertFirstButtonReturn, value.unicodeScalars.count >= 4, value.utf8.count <= 63 { pin = value }
+                done.signal()
+            }
+            if let window = webView?.window { alert.beginSheetModal(for: window, completionHandler: finish) } else { finish(alert.runModal()) }
+        }
+        done.wait()
+        return pin
     }
 
     static let shim = #"""
@@ -511,6 +722,7 @@ final class XCredsWebAuthnBridge: NSObject, WKScriptMessageHandlerWithReply {
         document.body.appendChild(banner);
       };
       var hide = function () { if (banner) { banner.remove(); banner = null; } };
+      window.__xcredsWebAuthnStatus = function (text) { if (banner) banner.textContent = String(text); };
 
       var get = function (options) {
         if (!options || !options.publicKey)
